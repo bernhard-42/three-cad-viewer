@@ -150,6 +150,36 @@ describe("captureView", () => {
     expect(captureRender.hover).toBe(false);
   });
 
+  test("the user's hover is back after the capture", async () => {
+    const viewer = await setup();
+    const highlight = viewer.rendered.nestedGroup.highlight;
+    const faces = [...viewer.rendered.nestedGroup.registry.entries()].filter(
+      (e) => e.topo === "face",
+    );
+    const hovered = (id) =>
+      (highlight.stateTexture.image.data[id] & HighlightFlag.HOVER) !== 0;
+    record(viewer);
+
+    highlight.setHover(faces[0].id);
+    await viewer.captureView({ view: "front" });
+    expect(hovered(faces[0].id)).toBe(true);
+
+    await viewer.captureView({ view: "current" });
+    expect(hovered(faces[0].id)).toBe(true);
+
+    // a whole solid's hover (solid filter) comes back as a whole
+    const solidPath = faces[0].solidPath;
+    highlight.setHoverSolid(solidPath);
+    const solidFaces = faces.filter((f) => f.solidPath === solidPath);
+    await viewer.captureView({ view: "iso" });
+    expect(solidFaces.every((f) => hovered(f.id))).toBe(true);
+
+    // no hover stays no hover
+    highlight.setHover(null);
+    await viewer.captureView({ view: "iso" });
+    expect(faces.some((f) => hovered(f.id))).toBe(false);
+  });
+
   test("clip planes are off unless requested, and restored afterwards", async () => {
     const viewer = await setup();
     viewer.setLocalClipping(true);

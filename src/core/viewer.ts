@@ -5114,6 +5114,7 @@ class Viewer {
     const helpersVisible =
       clipping.planeHelpers === null ? false : clipping.planeHelpers.visible;
 
+    const hover = rendered.nestedGroup.highlight?.saveHover() ?? null;
     rendered.nestedGroup.highlight?.setHover(null);
     if (!clip) {
       this.renderer.localClippingEnabled = false;
@@ -5141,6 +5142,7 @@ class Viewer {
       // Synchronous: the copy is taken before the user's view replaces the frame.
       return this.renderer.domElement.toDataURL("image/png");
     } finally {
+      if (hover !== null) rendered.nestedGroup.highlight?.restoreHover(hover);
       if (studio) this._studioManager.setCamera(userCamera);
       this.renderer.localClippingEnabled = localClipping;
       clipping.setVisible(planesVisible);

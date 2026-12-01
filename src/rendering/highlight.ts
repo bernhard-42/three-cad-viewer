@@ -89,6 +89,12 @@ export const HighlightFlag = {
 export type HighlightFlagValue =
   (typeof HighlightFlag)[keyof typeof HighlightFlag];
 
+/** A hover as {@link HighlightController.saveHover} returns it. */
+export interface HoverState {
+  readonly key: string;
+  readonly ids: readonly number[];
+}
+
 /**
  * Width of the highlight-state data texture in texels. Height grows with the
  * component count: `height = ceil((maxId + 1) / WIDTH)`. A component's texel is at
@@ -421,6 +427,19 @@ export class HighlightController {
     this.hoverIds = ids;
     this.hoverKey = key;
     for (const id of ids) this._setBit(id, HighlightFlag.HOVER, true);
+  }
+
+  /**
+   * The current hover, to put back with {@link restoreHover} after a frame that
+   * must not show it (an agent's capture).
+   */
+  saveHover(): HoverState {
+    return { key: this.hoverKey, ids: [...this.hoverIds] };
+  }
+
+  /** Put back a hover {@link saveHover} returned. */
+  restoreHover(state: HoverState): void {
+    this._applyHover(state.key, [...state.ids]);
   }
 
   /**
