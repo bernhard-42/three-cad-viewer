@@ -86991,6 +86991,17 @@ class HighlightController {
             this._setBit(id, HighlightFlag.HOVER, true);
     }
     /**
+     * The current hover, to put back with {@link restoreHover} after a frame that
+     * must not show it (an agent's capture).
+     */
+    saveHover() {
+        return { key: this.hoverKey, ids: [...this.hoverIds] };
+    }
+    /** Put back a hover {@link saveHover} returned. */
+    restoreHover(state) {
+        this._applyHover(state.key, [...state.ids]);
+    }
+    /**
      * Move the HOVER flag onto a single component `id` (clearing the previous hover),
      * or clear hover entirely when `id` is `null`/background.
      */
@@ -100801,7 +100812,7 @@ class Tools {
     }
 }
 
-const version = "5.2.1";
+const version = "5.2.2";
 
 /**
  * How far (client px) the cursor may move before a clicked or copied point in the
@@ -113993,38 +114004,81 @@ class Viewer {
             });
         };
         /**
-         * An image of the model from a preset view, rendered with a camera of its own,
-         * so the user's camera and view stay as they are (the user never sees the
-         * capture frame: it is rendered, read and replaced by the user's view in one
-         * task). The camera looks at the model's centre (the reset target) at zoom 1.
-         * The image shows the user's visibility, selection, agent marks and pick box;
-         * no hover, orientation marker or measurement overlay. Clip planes only with
-         * `clip: true`. Explode and a started animation are not undone: `displaced`
-         * says so.
-         * @param options - the view, the projection and whether to clip.
+         * An image of the model, rendered with a camera of its own, so the user's
+         * camera and view stay as they are (the user never sees the capture frame: it
+         * is rendered, read and replaced by the user's view in one task). The camera
+         * looks from a preset `view` or a `direction` at the model's centre, or at the
+         * centre of `fit`, and frames it like the preset view buttons do, times `zoom`;
+         * with `view: "current"` it is a copy of the user's camera. The image shows the
+         * user's visibility, selection, agent marks and pick box; no hover,
+         * orientation marker, pivot sphere or measurement overlay. Clip planes only
+         * with `clip: true`, for "current" unless `clip: false`. Explode and a started
+         * animation are not undone: `displaced` says so.
+         * @param options - view or direction, fit, zoom, projection, clipping.
          * @returns the image (PNG data URL at canvas size), the camera and `displaced`.
-         * @throws for an unknown view or before a model is shown.
+         * @throws for an unknown view, a zero direction, a zoom that is not positive,
+         *   an unknown `fit` path, or before a model is shown.
          */
         this.captureView = async (options) => {
             if (!this.ready) {
                 throw new Error("Viewer.render() must be called before captureView()");
             }
-            const view = options.view;
-            if (!isCameraDirection(view)) {
-                throw new Error(`Unknown view "${String(view)}", use one of ${CAMERA_DIRECTIONS.join(", ")}`);
+            if (options.view === "current") {
+                return this._captureCurrent(options);
+            }
+            const view = options.direction === undefined ? options.view : undefined;
+            if (options.direction === undefined && !isCameraDirection(view)) {
+                throw new Error(`Unknown view "${String(view)}", use one of ${CAMERA_DIRECTIONS.join(", ")}, "current", or a direction`);
+            }
+            const direction = options.direction === undefined
+                ? null
+                : new Vector3(...options.direction);
+            if (direction !== null && !(direction.length() > 0)) {
+                throw new Error(`The direction ${JSON.stringify(options.direction)} has no length`);
+            }
+            if (options.zoom !== undefined && !(options.zoom > 0)) {
+                throw new Error(`The zoom ${String(options.zoom)} is not positive`);
             }
             const ortho = options.ortho ?? this.rendered.camera.ortho;
-            const target = this.rendered.controls.target0.clone();
+            // The model's centre, as the preset view buttons aim (presetCamera), not
+            // the reset target: a host that keeps the camera carries the previous
+            // model's target over into it.
+            let target = new Vector3(...this.bbox.center());
+            let zoom = options.zoom ?? 1;
+            if (options.fit !== undefined && options.fit.length > 0) {
+                const sphere = this._fitBox(options.fit).getBoundingSphere(new Sphere());
+                target = sphere.center;
+                // At zoom 1 the camera frames a sphere of the scene's radius
+                // (Camera: the ortho frustum and the perspective distance both scale
+                // with it), so this frames the fitted sphere the same way. A point or a
+                // tiny component is framed at 1/50 of the scene's radius.
+                zoom *= this.bb_radius / Math.max(sphere.radius, this.bb_radius / 50);
+            }
             const capture = new Camera(this.state.get("cadWidth"), this.state.get("height"), this.bb_radius, target.toArray(), ortho, this.state.get("up"));
-            capture.presetCamera(view, 1);
+            if (direction === null) {
+                capture.presetCamera(view, zoom);
+            }
+            else {
+                const up = capture.getCamera().up.clone().normalize();
+                const along = direction.clone().normalize().dot(up);
+                if (Math.abs(along) > 0.9999) {
+                    // Looking along the up axis leaves lookAt without a roll: the top and
+                    // bottom presets carry their own rotation for exactly this.
+                    capture.presetCamera(along > 0 ? "top" : "bottom", zoom);
+                }
+                else {
+                    capture.setupCamera(true, direction, null, zoom);
+                    capture.lookAtTarget();
+                }
+            }
             const camera = capture.getCamera();
             camera.updateMatrixWorld();
-            const zoom = capture.getZoom();
+            zoom = capture.getZoom();
             const dataUrl = this._renderCapture(camera, zoom, options.clip === true);
             return {
                 dataUrl,
                 camera: {
-                    view,
+                    view: direction === null ? view : null,
                     ortho,
                     position: camera.position.toArray(),
                     target: target.toArray(),
@@ -116401,6 +116455,70 @@ class Viewer {
         this.update(this.updateMarker);
     }
     /**
+     * `captureView({ view: "current" })`: what the user sees, through a copy of
+     * the user's camera, so the image is the user's view without what only the
+     * person at the screen needs (hover, orientation marker, pivot sphere,
+     * measure overlay). Clipping as the user sees it unless `clip: false`.
+     */
+    _captureCurrent(options) {
+        if (options.direction !== undefined ||
+            options.fit !== undefined ||
+            options.zoom !== undefined ||
+            options.ortho !== undefined) {
+            throw new Error("view current is the user's camera as it is: no direction, fit, zoom or ortho");
+        }
+        const user = this.rendered.camera;
+        const camera = user.getCamera().clone();
+        camera.updateMatrixWorld();
+        camera.updateProjectionMatrix();
+        const zoom = user.getZoom();
+        const dataUrl = this._renderCapture(camera, zoom, options.clip !== false);
+        return {
+            dataUrl,
+            camera: {
+                view: "current",
+                ortho: user.ortho,
+                position: camera.position.toArray(),
+                target: this.rendered.controls.getTarget().toArray(),
+                up: camera.up.toArray(),
+                zoom,
+            },
+            displaced: this._displacement(),
+        };
+    }
+    /**
+     * The world box of the components and objects `paths` name, where they are
+     * shown (explode and animation included), for `captureView`'s `fit`. A
+     * component is boxed from its mesh points, as the double-click pick box is
+     * (`componentProxy`); an object from its group.
+     * @throws naming the paths that are neither.
+     */
+    _fitBox(paths) {
+        const nestedGroup = this.rendered.nestedGroup;
+        const box = new BoundingBox();
+        const unknown = [];
+        for (const path of paths) {
+            const found = nestedGroup.meshGeometry.componentPoints(path);
+            if (found !== null) {
+                const proxy = new ComponentProxy(found.points, found.object);
+                box.union(new BoundingBox().setFromObject(proxy, true));
+                proxy.dispose();
+                continue;
+            }
+            const group = nestedGroup.groups[path];
+            if (group != null) {
+                box.union(new BoundingBox().setFromObject(group, true));
+            }
+            else {
+                unknown.push(path);
+            }
+        }
+        if (unknown.length > 0) {
+            throw new Error(`Unknown paths to fit: ${unknown.join(", ")}`);
+        }
+        return box;
+    }
+    /**
      * Render one frame with `camera` instead of the user's, read it, and render the
      * user's view again, all in one task, so the capture frame is never shown. What
      * follows the user's camera in `update()` (light, clip culling, grid, Studio
@@ -116418,6 +116536,7 @@ class Viewer {
         const localClipping = this.renderer.localClippingEnabled;
         const planesVisible = clipping.planesVisible;
         const helpersVisible = clipping.planeHelpers === null ? false : clipping.planeHelpers.visible;
+        const hover = rendered.nestedGroup.highlight?.saveHover() ?? null;
         rendered.nestedGroup.highlight?.setHover(null);
         if (!clip) {
             this.renderer.localClippingEnabled = false;
@@ -116448,6 +116567,8 @@ class Viewer {
             return this.renderer.domElement.toDataURL("image/png");
         }
         finally {
+            if (hover !== null)
+                rendered.nestedGroup.highlight?.restoreHover(hover);
             if (studio)
                 this._studioManager.setCamera(userCamera);
             this.renderer.localClippingEnabled = localClipping;

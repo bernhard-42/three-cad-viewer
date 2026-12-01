@@ -1,5 +1,17 @@
 # Change log
 
+## v5.2.2 (unreleased)
+
+**Captures for agents (`captureView`)**
+
+- **Fix: a capture aims at the model's centre**, as the preset view buttons do. It aimed at the reset target, which a host that keeps the camera between shows carries over from the previous model, so the model could be off-centre or cut off.
+- **`direction`**: look from any direction instead of a preset, a vector from the target towards the camera, e.g. `[1, -1, 0.5]`. Along the up axis it gives the top or bottom view. `camera.view` in the result is `null` then.
+- **`fit`**: paths of faces, edges, vertices or objects to frame. The capture aims at the centre of their box and zooms until they fill the image as the whole model does at zoom 1; an unknown path throws and names it.
+- **`zoom`**: a zoom factor, on top of `fit`'s.
+- **`view: "current"`**: the user's view through a copy of the user's camera, with clipping as the user sees it, and without the hover highlight, the orientation marker and the pivot sphere.
+- **Fix: the user's hover highlight is back after a capture.** A capture leaves the hover out of its image, and the user's view lost it too until the mouse moved.
+- Only the capture's own camera changes; the user's camera, view and the Reset button are as before.
+
 ## v5.2.1
 
 **Fixes**
