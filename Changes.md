@@ -1,6 +1,6 @@
 # Change log
 
-## v5.2.2 (unreleased)
+## v5.2.2
 
 **Captures for agents (`captureView`)**
 
