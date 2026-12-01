@@ -222,11 +222,30 @@ interface ImageResult {
 
 /** Options of {@link Viewer.captureView}. */
 export interface CaptureViewOptions {
-  /** Preset view: "iso", "front", "rear", "left", "right", "top" or "bottom". */
-  view: CameraDirection;
+  /**
+   * Preset view: "iso", "front", "rear", "left", "right", "top" or "bottom"; or
+   * "current", the user's camera as it is (no direction, fit, zoom or ortho).
+   */
+  view?: CameraDirection | "current";
+  /**
+   * Look from this direction instead of a preset: a vector in world coordinates
+   * from the target towards the camera, e.g. [1, -1, 0.5].
+   */
+  direction?: THREE.Vector3Tuple;
+  /**
+   * Paths of faces, edges, vertices ("/box/faces/faces_3") or objects ("/box")
+   * to frame: the camera aims at the centre of their box and zooms until they
+   * fill the image as the whole model does at zoom 1. Default: the whole model.
+   */
+  fit?: string[];
+  /** Zoom factor; with `fit`, on top of the fitted zoom. Default 1. */
+  zoom?: number;
   /** Orthographic (true) or perspective (false); default: the user's projection. */
   ortho?: boolean;
-  /** Keep the user's clip planes in the image; default false (no clipping). */
+  /**
+   * Keep the user's clip planes in the image; default false (no clipping), for
+   * "current" true (as the user sees it).
+   */
   clip?: boolean;
 }
 
@@ -239,7 +258,8 @@ export interface CaptureViewResult {
   dataUrl: string;
   /** The camera the image was rendered with. */
   camera: {
-    view: CameraDirection;
+    /** The preset, "current" for the user's camera, or null for a `direction`. */
+    view: CameraDirection | "current" | null;
     ortho: boolean;
     position: THREE.Vector3Tuple;
     target: THREE.Vector3Tuple;
@@ -4900,17 +4920,20 @@ class Viewer {
   };
 
   /**
-   * An image of the model from a preset view, rendered with a camera of its own,
-   * so the user's camera and view stay as they are (the user never sees the
-   * capture frame: it is rendered, read and replaced by the user's view in one
-   * task). The camera looks at the model's centre (the reset target) at zoom 1.
-   * The image shows the user's visibility, selection, agent marks and pick box;
-   * no hover, orientation marker or measurement overlay. Clip planes only with
-   * `clip: true`. Explode and a started animation are not undone: `displaced`
-   * says so.
-   * @param options - the view, the projection and whether to clip.
+   * An image of the model, rendered with a camera of its own, so the user's
+   * camera and view stay as they are (the user never sees the capture frame: it
+   * is rendered, read and replaced by the user's view in one task). The camera
+   * looks from a preset `view` or a `direction` at the model's centre, or at the
+   * centre of `fit`, and frames it like the preset view buttons do, times `zoom`;
+   * with `view: "current"` it is a copy of the user's camera. The image shows the
+   * user's visibility, selection, agent marks and pick box; no hover,
+   * orientation marker, pivot sphere or measurement overlay. Clip planes only
+   * with `clip: true`, for "current" unless `clip: false`. Explode and a started
+   * animation are not undone: `displaced` says so.
+   * @param options - view or direction, fit, zoom, projection, clipping.
    * @returns the image (PNG data URL at canvas size), the camera and `displaced`.
-   * @throws for an unknown view or before a model is shown.
+   * @throws for an unknown view, a zero direction, a zoom that is not positive,
+   *   an unknown `fit` path, or before a model is shown.
    */
   captureView = async (
     options: CaptureViewOptions,
@@ -4918,14 +4941,46 @@ class Viewer {
     if (!this.ready) {
       throw new Error("Viewer.render() must be called before captureView()");
     }
-    const view = options.view;
-    if (!isCameraDirection(view)) {
+    if (options.view === "current") {
+      return this._captureCurrent(options);
+    }
+    const view = options.direction === undefined ? options.view : undefined;
+    if (options.direction === undefined && !isCameraDirection(view)) {
       throw new Error(
-        `Unknown view "${String(view)}", use one of ${CAMERA_DIRECTIONS.join(", ")}`,
+        `Unknown view "${String(view)}", use one of ${CAMERA_DIRECTIONS.join(", ")}, "current", or a direction`,
       );
     }
+    const direction =
+      options.direction === undefined
+        ? null
+        : new THREE.Vector3(...options.direction);
+    if (direction !== null && !(direction.length() > 0)) {
+      throw new Error(
+        `The direction ${JSON.stringify(options.direction)} has no length`,
+      );
+    }
+    if (options.zoom !== undefined && !(options.zoom > 0)) {
+      throw new Error(`The zoom ${String(options.zoom)} is not positive`);
+    }
     const ortho = options.ortho ?? this.rendered.camera.ortho;
-    const target = this.rendered.controls.target0.clone();
+
+    // The model's centre, as the preset view buttons aim (presetCamera), not
+    // the reset target: a host that keeps the camera carries the previous
+    // model's target over into it.
+    let target = new THREE.Vector3(...this.bbox!.center());
+    let zoom = options.zoom ?? 1;
+    if (options.fit !== undefined && options.fit.length > 0) {
+      const sphere = this._fitBox(options.fit).getBoundingSphere(
+        new THREE.Sphere(),
+      );
+      target = sphere.center;
+      // At zoom 1 the camera frames a sphere of the scene's radius
+      // (Camera: the ortho frustum and the perspective distance both scale
+      // with it), so this frames the fitted sphere the same way. A point or a
+      // tiny component is framed at 1/50 of the scene's radius.
+      zoom *= this.bb_radius / Math.max(sphere.radius, this.bb_radius / 50);
+    }
+
     const capture = new Camera(
       this.state.get("cadWidth"),
       this.state.get("height"),
@@ -4934,15 +4989,28 @@ class Viewer {
       ortho,
       this.state.get("up"),
     );
-    capture.presetCamera(view, 1);
+    if (direction === null) {
+      capture.presetCamera(view as CameraDirection, zoom);
+    } else {
+      const up = capture.getCamera().up.clone().normalize();
+      const along = direction.clone().normalize().dot(up);
+      if (Math.abs(along) > 0.9999) {
+        // Looking along the up axis leaves lookAt without a roll: the top and
+        // bottom presets carry their own rotation for exactly this.
+        capture.presetCamera(along > 0 ? "top" : "bottom", zoom);
+      } else {
+        capture.setupCamera(true, direction, null, zoom);
+        capture.lookAtTarget();
+      }
+    }
     const camera = capture.getCamera();
     camera.updateMatrixWorld();
-    const zoom = capture.getZoom();
+    zoom = capture.getZoom();
     const dataUrl = this._renderCapture(camera, zoom, options.clip === true);
     return {
       dataUrl,
       camera: {
-        view,
+        view: direction === null ? (view as CameraDirection) : null,
         ortho,
         position: camera.position.toArray(),
         target: target.toArray(),
@@ -4952,6 +5020,75 @@ class Viewer {
       displaced: this._displacement(),
     };
   };
+
+  /**
+   * `captureView({ view: "current" })`: what the user sees, through a copy of
+   * the user's camera, so the image is the user's view without what only the
+   * person at the screen needs (hover, orientation marker, pivot sphere,
+   * measure overlay). Clipping as the user sees it unless `clip: false`.
+   */
+  private _captureCurrent(options: CaptureViewOptions): CaptureViewResult {
+    if (
+      options.direction !== undefined ||
+      options.fit !== undefined ||
+      options.zoom !== undefined ||
+      options.ortho !== undefined
+    ) {
+      throw new Error(
+        "view current is the user's camera as it is: no direction, fit, zoom or ortho",
+      );
+    }
+    const user = this.rendered.camera;
+    const camera = user.getCamera().clone();
+    camera.updateMatrixWorld();
+    camera.updateProjectionMatrix();
+    const zoom = user.getZoom();
+    const dataUrl = this._renderCapture(camera, zoom, options.clip !== false);
+    return {
+      dataUrl,
+      camera: {
+        view: "current",
+        ortho: user.ortho,
+        position: camera.position.toArray(),
+        target: this.rendered.controls.getTarget().toArray(),
+        up: camera.up.toArray(),
+        zoom,
+      },
+      displaced: this._displacement(),
+    };
+  }
+
+  /**
+   * The world box of the components and objects `paths` name, where they are
+   * shown (explode and animation included), for `captureView`'s `fit`. A
+   * component is boxed from its mesh points, as the double-click pick box is
+   * (`componentProxy`); an object from its group.
+   * @throws naming the paths that are neither.
+   */
+  private _fitBox(paths: string[]): BoundingBox {
+    const nestedGroup = this.rendered.nestedGroup;
+    const box = new BoundingBox();
+    const unknown: string[] = [];
+    for (const path of paths) {
+      const found = nestedGroup.meshGeometry.componentPoints(path);
+      if (found !== null) {
+        const proxy = new ComponentProxy(found.points, found.object);
+        box.union(new BoundingBox().setFromObject(proxy, true));
+        proxy.dispose();
+        continue;
+      }
+      const group = nestedGroup.groups[path];
+      if (group != null) {
+        box.union(new BoundingBox().setFromObject(group, true));
+      } else {
+        unknown.push(path);
+      }
+    }
+    if (unknown.length > 0) {
+      throw new Error(`Unknown paths to fit: ${unknown.join(", ")}`);
+    }
+    return box;
+  }
 
   /**
    * Render one frame with `camera` instead of the user's, read it, and render the

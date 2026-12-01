@@ -103,9 +103,7 @@ describe("captureView", () => {
     const front = await viewer.captureView({ view: "front", ortho: true });
     expect(front.camera.view).toBe("front");
     expect(front.camera.ortho).toBe(true);
-    expect(front.camera.target).toEqual(
-      viewer.rendered.controls.target0.toArray(),
-    );
+    expect(front.camera.target).toEqual(viewer.bbox.center());
     const dir = new THREE.Vector3(...front.camera.position)
       .sub(new THREE.Vector3(...front.camera.target))
       .normalize();
@@ -178,6 +176,178 @@ describe("captureView", () => {
     );
     expect(captureRender.clip).toBe(true);
     expect(captureRender.planes).toBe(true);
+  });
+
+  test("aims at the model's centre, not at a reset target a kept camera carried over", async () => {
+    const viewer = await setup();
+    // What a host's "keep" leaves behind: the previous model's target.
+    viewer.rendered.controls.target0.set(100, 0, 0);
+    record(viewer);
+    const result = await viewer.captureView({ view: "iso" });
+    expect(result.camera.target).toEqual(viewer.bbox.center());
+  });
+
+  test("looks from a direction of the caller's choice", async () => {
+    const viewer = await setup();
+    record(viewer);
+    const result = await viewer.captureView({ direction: [2, 2, 0] });
+    expect(result.camera.view).toBeNull();
+    const dir = new THREE.Vector3(...result.camera.position)
+      .sub(new THREE.Vector3(...result.camera.target))
+      .normalize();
+    expect(dir.x).toBeCloseTo(Math.SQRT1_2);
+    expect(dir.y).toBeCloseTo(Math.SQRT1_2);
+    expect(dir.z).toBeCloseTo(0);
+    expect(result.camera.up).toEqual([0, 0, 1]);
+  });
+
+  test("a direction along the up axis looks like the top view, without a broken camera", async () => {
+    const viewer = await setup();
+    record(viewer);
+    const result = await viewer.captureView({ direction: [0, 0, 3] });
+    const dir = new THREE.Vector3(...result.camera.position)
+      .sub(new THREE.Vector3(...result.camera.target))
+      .normalize();
+    expect(dir.z).toBeCloseTo(1);
+    expect(result.camera.position.every(Number.isFinite)).toBe(true);
+    const top = await viewer.captureView({ view: "top" });
+    expect(result.camera.position).toEqual(top.camera.position);
+  });
+
+  test("zoom enlarges by the given factor", async () => {
+    const viewer = await setup();
+    record(viewer);
+    const result = await viewer.captureView({
+      view: "front",
+      ortho: true,
+      zoom: 2.5,
+    });
+    expect(result.camera.zoom).toBeCloseTo(2.5);
+  });
+
+  test("fit aims at the given components and zooms until they fill the image", async () => {
+    const viewer = await setup();
+    record(viewer);
+    const face = [...viewer.rendered.nestedGroup.registry.entries()].find(
+      (e) => e.topo === "face",
+    );
+    const result = await viewer.captureView({
+      view: "iso",
+      ortho: true,
+      fit: [face.path],
+    });
+    const points = viewer.rendered.nestedGroup.meshGeometry.componentPoints(
+      face.path,
+    );
+    const box = new THREE.Box3().setFromBufferAttribute(
+      new THREE.BufferAttribute(points.points, 3),
+    );
+    box.applyMatrix4(points.object.matrixWorld);
+    const sphere = box.getBoundingSphere(new THREE.Sphere());
+    expect(result.camera.target[0]).toBeCloseTo(sphere.center.x);
+    expect(result.camera.target[1]).toBeCloseTo(sphere.center.y);
+    expect(result.camera.target[2]).toBeCloseTo(sphere.center.z);
+    expect(result.camera.zoom).toBeCloseTo(viewer.bb_radius / sphere.radius);
+  });
+
+  test("fit takes whole objects too", async () => {
+    const viewer = await setup();
+    record(viewer);
+    const face = [...viewer.rendered.nestedGroup.registry.entries()].find(
+      (e) => e.topo === "face",
+    );
+    const object = face.path.replace(/\/faces\/faces_\d+$/, "");
+    const result = await viewer.captureView({ view: "iso", fit: [object] });
+    const expected = new THREE.Box3()
+      .setFromObject(viewer.rendered.nestedGroup.groups[object], true)
+      .getCenter(new THREE.Vector3());
+    expect(result.camera.target[0]).toBeCloseTo(expected.x);
+    expect(result.camera.target[1]).toBeCloseTo(expected.y);
+    expect(result.camera.target[2]).toBeCloseTo(expected.z);
+  });
+
+  test("fit with an unknown path throws and names it", async () => {
+    const viewer = await setup();
+    record(viewer);
+    await expect(
+      viewer.captureView({ view: "iso", fit: ["/Group/nope"] }),
+    ).rejects.toThrow(/\/Group\/nope/);
+  });
+
+  test("needs a view or a direction, and a direction that has a length", async () => {
+    const viewer = await setup();
+    record(viewer);
+    await expect(viewer.captureView({})).rejects.toThrow(/view/);
+    await expect(viewer.captureView({ direction: [0, 0, 0] })).rejects.toThrow(
+      /direction/,
+    );
+    await expect(viewer.captureView({ view: "iso", zoom: 0 })).rejects.toThrow(
+      /zoom/,
+    );
+    await expect(viewer.captureView({ view: "iso", zoom: -2 })).rejects.toThrow(
+      /zoom/,
+    );
+  });
+
+  test("direction, fit and zoom leave the user's camera untouched", async () => {
+    const viewer = await setup();
+    const before = userState(viewer);
+    const face = [...viewer.rendered.nestedGroup.registry.entries()].find(
+      (e) => e.topo === "face",
+    );
+    record(viewer);
+    await viewer.captureView({
+      direction: [1, 2, 3],
+      fit: [face.path],
+      zoom: 2,
+    });
+    expect(userState(viewer)).toEqual(before);
+  });
+
+  test("view current renders through a copy of the user's camera, without hover", async () => {
+    const viewer = await setup();
+    // the user has turned, panned and zoomed
+    viewer.setCameraPosition([30, -40, 25]);
+    viewer.setCameraTarget([2, 1, 0]);
+    viewer.setCameraZoom(1.7);
+    const before = userState(viewer);
+    const user = viewer.rendered.camera.getCamera();
+    const highlight = viewer.rendered.nestedGroup.highlight;
+    const face = [...viewer.rendered.nestedGroup.registry.entries()].find(
+      (e) => e.topo === "face",
+    );
+    highlight.setHover(face.id);
+    const events = record(viewer, () => ({
+      hover:
+        (highlight.stateTexture.image.data[face.id] & HighlightFlag.HOVER) !==
+        0,
+    }));
+    const result = await viewer.captureView({ view: "current" });
+    const captureRender = events.find(
+      (e) => e.type === "render" && e.camera !== user,
+    );
+    expect(captureRender.camera).not.toBe(user);
+    expect(captureRender.camera.position.toArray()).toEqual(before.position);
+    expect(captureRender.camera.quaternion.toArray()).toEqual(
+      before.quaternion,
+    );
+    expect(captureRender.hover).toBe(false);
+    expect(result.camera.view).toBe("current");
+    expect(result.camera.target).toEqual(before.target);
+    expect(result.camera.zoom).toBeCloseTo(before.zoom);
+    expect(result.camera.ortho).toBe(before.ortho);
+    expect(userState(viewer)).toEqual(before);
+  });
+
+  test("view current takes no direction or fit", async () => {
+    const viewer = await setup();
+    record(viewer);
+    await expect(
+      viewer.captureView({ view: "current", fit: ["/x"] }),
+    ).rejects.toThrow(/current/);
+    await expect(
+      viewer.captureView({ view: "current", direction: [1, 0, 0] }),
+    ).rejects.toThrow(/current/);
   });
 
   test("displaced says why positions differ from the model", async () => {
